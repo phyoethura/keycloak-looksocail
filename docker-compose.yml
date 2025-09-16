@@ -1,0 +1,130 @@
+
+services:
+
+  # ------------------------------
+  # PostgreSQL Database for Keycloak
+  # ------------------------------
+  keycloak-db:
+    image: postgres:15-alpine
+    container_name: keycloak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./keycloak/db-data:/var/lib/postgresql/data
+    networks:
+      - proxy-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ------------------------------
+  # Keycloak IDP
+  # ------------------------------
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    container_name: keycloak
+    restart: unless-stopped
+    depends_on:
+      keycloak-db:
+        condition: service_healthy
+    environment:
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-db:5432/${POSTGRES_DB}
+      KC_DB_USERNAME: ${POSTGRES_USER}
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      KC_HTTP_ENABLED: true
+      KC_PROXY: edge
+      KC_HOSTNAME_URL: http://localhost:8080
+    command: ["start-dev"]
+    ports:
+      - "8080:8080"
+    networks:
+      - proxy-network
+    volumes:
+      - ./keycloak/data:/opt/keycloak/data
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8080 && echo -e 'GET /realms/master HTTP/1.1\\r\\nHost: 127.0.0.1:8080\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3 | grep -q '200 OK'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ------------------------------
+  # Vaultwarden
+  # ------------------------------
+  vaultwarden:
+    image: vaultwarden/server:latest
+    container_name: vaultwarden
+    restart: unless-stopped
+    environment:
+      ADMIN_TOKEN: ${VAULTWARDEN_ADMIN_TOKEN}
+      SIGNUPS_ALLOWED: ${VAULTWARDEN_SIGNUPS_ALLOWED}
+      DOMAIN: http://${VAULTWARDEN_URL}
+      WEBSOCKET_ENABLED: true
+      SHOW_PASSWORD_HINT: false
+      LOG_LEVEL: warn
+    networks:
+      - proxy-network
+    volumes:
+      - ./vaultwarden/data:/data
+    labels:
+      - "traefik.enable=false"
+
+  # ------------------------------
+  # OAuth2 Proxy (enforces Keycloak login)
+  # ------------------------------
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:latest
+    container_name: oauth2-proxy
+    restart: unless-stopped
+    extra_hosts:
+      - "localhost:host-gateway"
+    command:
+      - --provider=oidc
+      - --oidc-issuer-url=http://localhost:8080/realms/master
+      - --client-id=vaultwarden
+      - --client-secret=${OAUTH2_PROXY_CLIENT_SECRET}
+      - --cookie-secret=${OAUTH2_PROXY_COOKIE_SECRET}
+      - --redirect-url=http://${VAULTWARDEN_URL}/oauth2/callback
+      - --email-domain=*
+      - --upstream=http://vaultwarden:80/
+      - --http-address=0.0.0.0:4180
+      - --skip-provider-button=true
+      - --cookie-secure=false
+      - --cookie-httponly=true
+      - --pass-host-header=true
+      - --set-xauthrequest=true
+      - --insecure-oidc-allow-unverified-email
+    networks:
+      - proxy-network
+    ports:
+      - "4180:4180"
+
+  # ------------------------------
+  # Nginx Proxy Manager
+  # ------------------------------
+  nginx-proxy-manager:
+    image: 'jc21/nginx-proxy-manager:latest'
+    container_name: nginx-proxy-manager
+    restart: unless-stopped
+    ports:
+      - '85:80'
+      - '443:443'
+      - '81:81'
+    volumes:
+      - ./nginx-proxy-manager/data:/data
+      - ./nginx/certs:/etc/letsencrypt
+    networks:
+      - proxy-network
+    environment:
+      DB_SQLITE_FILE: "/data/database.sqlite"
+
+networks:
+  proxy-network:
+    external: true
